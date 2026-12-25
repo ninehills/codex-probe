@@ -15,12 +15,16 @@ import io
 import json
 import math
 import os
+import shlex
+import shutil
 import struct
+import subprocess
 import sys
 import time
 import unicodedata
 import urllib.error
 import urllib.request
+import uuid
 import wave
 from pathlib import Path
 from typing import Any
@@ -29,6 +33,7 @@ DEFAULT_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
 DEFAULT_MODEL = "gpt-6.3-astra"
 DEFAULT_EFFORT = "low"
 DEFAULT_AUTH_PATH = Path.home() / ".codex" / "auth.json"
+DEFAULT_LOCK_PATH = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "codex-probe.lock"
 USER_AGENT = "codex_cli_rs/0.180.0 (Mac OS; arm64)"
 
 
@@ -466,6 +471,143 @@ def print_report(
     print(render_box("Codex 自测报告", lines, st, width=72))
 
 
+def run_probes(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None, str]:
+    try:
+        token, account_id = load_auth(Path(args.auth).expanduser())
+        mime, audio_b64, audio_desc = load_audio_base64(args.audio)
+    except Exception as e:
+        return 2, {"verdict": {"overall": "error", "summary": f"初始化失败: {e}"}, "error": str(e)}, ""
+    base = {"model": args.model, "reasoning": {"effort": args.effort}, "store": False, "stream": True}
+    text_res = send_probe(
+        name="text", endpoint=args.endpoint, token=token, account_id=account_id, timeout=args.timeout,
+        payload={**base, "instructions": "Reply with OK.", "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]},
+    )
+    audio_res = send_probe(
+        name="audio", endpoint=args.endpoint, token=token, account_id=account_id, timeout=args.timeout,
+        payload={**base, "instructions": "Briefly describe what you hear in the audio in under 12 words.", "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "What is in this audio?"}, {"type": "input_audio", "audio_url": f"data:{mime};base64,{audio_b64}"}]}]},
+    )
+    verdict = evaluate(text_res, audio_res)
+    return (0 if verdict["overall"] == "ok" else 1), {"model": args.model, "effort": args.effort, "verdict": verdict, "probes": {"text": text_res, "audio": audio_res}}, audio_desc
+
+
+DONE_LOCK_TTL_SECONDS = 12 * 3600
+ERROR_LOCK_TTL_SECONDS = 300
+
+
+def short_verdict_label(overall: str | None) -> str | None:
+    # Silent on healthy results so normal sessions never produce desktop noise.
+    return {"ok": None, "degraded": "疑似降智", "error": "检测异常"}.get(overall, "未知")
+
+
+def send_notification(body: str, notify_cmd: str | None = None) -> None:
+    try:  # Best-effort side-channel; failures must never alter hook or worker exit codes.
+        if notify_cmd:
+            cmd = [*shlex.split(notify_cmd), body]
+        elif sys.platform == "darwin" and shutil.which("osascript"):
+            cmd = ["osascript", "-e", f'display notification {json.dumps(body, ensure_ascii=False)} with title "Codex Probe"']
+        elif sys.platform.startswith("linux") and shutil.which("notify-send"):
+            cmd = ["notify-send", "Codex Probe", body]
+        else:
+            return
+        subprocess.run(cmd, check=False, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+
+
+def read_lock_data(lock_path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError):
+        return {"status": "corrupt"}
+
+
+def is_lock_expired(lock_path: Path, data: dict[str, Any], done_ttl: float = DONE_LOCK_TTL_SECONDS) -> bool:
+    now, status = time.time(), data.get("status")
+    try:
+        mtime = lock_path.stat().st_mtime
+    except OSError:
+        return True
+    if status == "done":
+        fin = data.get("finished_at_epoch")
+        res = data.get("result") if isinstance(data.get("result"), dict) else {}
+        verdict = res.get("verdict") if isinstance(res.get("verdict"), dict) else {}
+        ttl = min(done_ttl, ERROR_LOCK_TTL_SECONDS) if verdict.get("overall") == "error" else done_ttl
+        return (now - (float(fin) if isinstance(fin, (int, float)) and math.isfinite(fin) else mtime)) > ttl
+    exp = data.get("expires_at_epoch") if status == "running" else None
+    return (now > exp) if isinstance(exp, (int, float)) and math.isfinite(exp) else (now - mtime) > 120
+
+
+def write_lock_json(lock_path: Path, payload: dict[str, Any]) -> None:
+    tmp = lock_path.with_name(f"{lock_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with os.fdopen(os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+            f.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        os.replace(tmp, lock_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def run_hook_worker(args: argparse.Namespace) -> int:
+    lock_path = Path(args.lock_file).expanduser()
+    try:
+        rc, report, _ = run_probes(args)
+    except Exception as e:
+        rc, report = 1, {"verdict": {"overall": "error", "summary": f"检测异常: {e}"}}
+    label = short_verdict_label((report.get("verdict") or {}).get("overall"))
+    try:  # Skip write/notify if lock was manually removed or replaced by a newer run.
+        if args.lock_token and read_lock_data(lock_path).get("token") != args.lock_token:
+            return rc
+        write_lock_json(lock_path, {"status": "done", "finished_at": dt.datetime.now().isoformat(timespec="seconds"), "finished_at_epoch": time.time(), "exit_code": rc, "result": report})
+    except FileNotFoundError:
+        return rc
+    except OSError:
+        pass
+    if label:
+        send_notification(label, args.notify_cmd)
+    return rc
+
+
+def run_hook(args: argparse.Namespace) -> int:
+    import fcntl
+    lock_path = Path(args.lock_file).expanduser()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # Persistent guard file serializes lock reclaim and creation across concurrent startups.
+    gfd = os.open(str(lock_path.with_name(f"{lock_path.name}.guard")), os.O_CREAT | os.O_RDWR, 0o600)
+    note: str | None = None
+    try:
+        fcntl.flock(gfd, fcntl.LOCK_EX)
+        try:
+            existing = read_lock_data(lock_path)
+            expired = is_lock_expired(lock_path, existing, args.lock_ttl)
+        except FileNotFoundError:
+            existing, expired = None, True
+        if existing is not None and not expired:
+            res = existing.get("result") if isinstance(existing.get("result"), dict) else {}
+            verdict = res.get("verdict") if isinstance(res.get("verdict"), dict) else {}
+            cached = "检测中" if existing.get("status") == "running" else short_verdict_label(verdict.get("overall"))
+            note = f"沿用:{cached}" if cached else None
+        else:
+            token, now = uuid.uuid4().hex, time.time()
+            write_lock_json(lock_path, {"status": "running", "token": token, "started_at": dt.datetime.now().isoformat(timespec="seconds"), "started_at_epoch": now, "expires_at_epoch": now + 2 * args.timeout + 60})
+            cmd = [sys.executable, str(Path(__file__).resolve()), "--hook-worker", "--lock-file", str(lock_path), "--lock-token", token, "--model", args.model, "--effort", args.effort, "--endpoint", args.endpoint, "--auth", args.auth, "--timeout", str(args.timeout), *(["--audio", args.audio] if args.audio else []), *(["--notify-cmd", args.notify_cmd] if args.notify_cmd else [])]
+            try:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+            except Exception:
+                if lock_path.exists() and read_lock_data(lock_path).get("token") == token:
+                    lock_path.unlink(missing_ok=True)
+                raise
+    finally:
+        fcntl.flock(gfd, fcntl.LOCK_UN)
+        os.close(gfd)
+    if note:
+        send_notification(note, args.notify_cmd)
+    return 0
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Codex 降智自测（文本 top_p + 音频 base64 支持检测）")
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"目标模型（默认: {DEFAULT_MODEL}）")
@@ -477,90 +619,41 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--json", action="store_true", help="输出原始 JSON 结果")
     p.add_argument("--no-color", action="store_true", help="禁用终端颜色")
     p.add_argument("--color", action="store_true", help="强制启用终端颜色")
+    p.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--hook-worker", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--lock-file", default=str(DEFAULT_LOCK_PATH), help=argparse.SUPPRESS)
+    p.add_argument("--lock-ttl", type=float, default=float(DONE_LOCK_TTL_SECONDS), help=f"hook 缓存锁有效期秒数（默认: {DONE_LOCK_TTL_SECONDS}）")
+    p.add_argument("--lock-token", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--notify-cmd", default=None, help=argparse.SUPPRESS)
     return p.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    if args.hook_worker:
+        return run_hook_worker(args)
+    if args.hook:
+        return run_hook(args)
+
     use_color = args.color or (sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR"))
     st = Style(use_color)
-
-    try:
-        token, account_id = load_auth(Path(args.auth).expanduser())
-        mime, audio_b64, audio_desc = load_audio_base64(args.audio)
-    except Exception as e:
-        print(st.badge_err(f"初始化失败: {e}"), file=sys.stderr)
-        return 2
-
-    text_payload = {
-        "model": args.model,
-        "instructions": "Reply with OK.",
-        "input": [
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hi"}],
-            }
-        ],
-        "reasoning": {"effort": args.effort},
-        "store": False,
-        "stream": True,
-    }
-
-    audio_payload = {
-        "model": args.model,
-        "instructions": "Briefly describe what you hear in the audio in under 12 words.",
-        "input": [
-            {
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": "What is in this audio?"},
-                    {"type": "input_audio", "audio_url": f"data:{mime};base64,{audio_b64}"},
-                ],
-            }
-        ],
-        "reasoning": {"effort": args.effort},
-        "store": False,
-        "stream": True,
-    }
-
-    text_res = send_probe(
-        name="text",
-        endpoint=args.endpoint,
-        token=token,
-        account_id=account_id,
-        payload=text_payload,
-        timeout=args.timeout,
-    )
-    audio_res = send_probe(
-        name="audio",
-        endpoint=args.endpoint,
-        token=token,
-        account_id=account_id,
-        payload=audio_payload,
-        timeout=args.timeout,
-    )
-
-    verdict = evaluate(text_res, audio_res)
+    rc, report, audio_desc = run_probes(args)
+    if report is None or "probes" not in report:
+        detail = (report or {}).get("error", "未知错误")
+        print(st.badge_err(f"初始化失败: {detail}"), file=sys.stderr)
+        return rc
+    assert report is not None
 
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "model": args.model,
-                    "effort": args.effort,
-                    "verdict": verdict,
-                    "probes": {"text": text_res, "audio": audio_res},
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
+        print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        print_report(args.model, args.effort, audio_desc, text_res, audio_res, verdict, st)
+        verdict = report["verdict"]
+        print_report(
+            args.model, args.effort, audio_desc,
+            report["probes"]["text"], report["probes"]["audio"], verdict, st,
+        )
 
-    return 0 if verdict["overall"] == "ok" else 1
+    return rc
 
 
 if __name__ == "__main__":
